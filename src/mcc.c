@@ -202,12 +202,14 @@ static size_t arg2reg(String_Builder *sb, X64RegMap *map, Arg *arg, X64RegKind r
 
 static void x64_store(String_Builder *sb, X64RegKind dst, X64RegKind src, size_t size)
 {
+  assert(size == 1 || size == 2 || size == 4 || size == 8);
   sb_appendf(sb, "    mov%c %s, (%s)\n",
              cmd_suff[size], regs[src][size], regs[dst][8]);
 }
 
 static void x64_load(String_Builder *sb, X64RegKind dst, X64RegKind src, size_t size)
 {
+  assert(size == 1 || size == 2 || size == 4 || size == 8);
   sb_appendf(sb, "    mov%c (%s), %s\n",
              cmd_suff[size], regs[src][8], regs[dst][size]);
 }
@@ -364,6 +366,7 @@ String_Builder gen_code_x86_64_gas(const Program *prog)
         TypeKind type_kind = op->binop.lhs.type.kind;
         size_t   size      = op->binop.lhs.type.size > op->binop.rhs.type.size?
           op->binop.lhs.type.size : op->binop.rhs.type.size;
+        assert(size == 1 || size == 2 || size == 4 || size == 8);
         char s = cmd_suff[size];
 
         if (op->binop.lhs.type.size < size) {
@@ -378,12 +381,19 @@ String_Builder gen_code_x86_64_gas(const Program *prog)
         }
         arg2reg(&sb, &map, &op->binop.rhs, RBX);
 
-        static_assert(__binop_kind_count == 11, "introduced more binop kinds");
+        static_assert(__binop_kind_count == 12, "introduced more binop kinds");
         switch (op->binop.kind) {
         case BINOP_ADD:
           sb_appendf(&sb, "    add%c %s, %s\n",
                      s, regs[RBX][size], regs[RAX][size]);
           break;
+        case BINOP_LEA: {
+          assert(type_kind == TYPE_PTR);
+          size_t item_size = op->binop.lhs.type.ptr.inner->size;
+          sb_appendf(&sb, "    lea%c (%s, %s, %ld), %s\n",
+                     s, regs[RAX][size], regs[RBX][size], item_size,
+                     regs[RAX][size]);
+        } break;
         case BINOP_SUB:
           sb_appendf(&sb, "    sub%c %s, %s\n",
                      s, regs[RBX][size], regs[RAX][size]);

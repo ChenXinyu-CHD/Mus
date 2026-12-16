@@ -15,6 +15,7 @@ typedef enum {
   EXPR_REF,
   EXPR_DREF,
   EXPR_ARR_INIT,
+  EXPR_ARR_ITEM,
   __expr_kind_count
 } Expr_Kind;
 
@@ -38,6 +39,8 @@ typedef enum {
   BINOP_GT,
   BINOP_LE,
   BINOP_GE,
+  // only used by compiler
+  BINOP_LEA,
   __binop_kind_count,
 } BinopKind;
 
@@ -108,6 +111,10 @@ struct Expr {
       // only one element.
       Expr *repeat;
     } arr_init;
+    struct {
+      Expr *arr;
+      Expr *index;
+    } arr_item;
   };
 };
 
@@ -250,9 +257,25 @@ static bool compile_type_expr(Lexer *l, TypeExpr *type)
       if (!prefetch_not_none(l)) return false;
       mutable = true;
     }
-    TypeExpr inner;
+    TypeExpr inner = {0};
     if (!compile_type_expr(l, &inner)) return false;
     *type = type_ptr(inner, mutable);
+    return true;
+  }
+  case '[': {
+    if (!prefetch_not_none(l)) return false;
+    TypeExpr inner = {0};
+    if (!compile_type_expr(l, &inner)) return false;
+    if (!prefetch_expect_token(l, ';')) return false;
+    // TODO: compiletime expression should be allowed here
+    if (!prefetch_expect_token(l, TOKEN_INT)) return false;
+    String_View count = l->current.str;
+    if (!prefetch_expect_token(l, ']')) return false;
+
+    type->kind = TYPE_ARRAY;
+    type->arr.inner = arena_copy(inner);
+    type->arr.count = sv_to_int(count);
+    type->size = inner.size * type->arr.count;
     return true;
   }
   default:
@@ -332,7 +355,7 @@ static bool expr_atom(Token token, Expr *result)
 {
   result->loc  = token.start;
 
-  static_assert(__expr_kind_count == 9, "introduced more expr kinds");
+  static_assert(__expr_kind_count == 10, "introduced more expr kinds");
   switch (token.kind) {
   case TOKEN_STR:
     result->kind = EXPR_STR;
@@ -412,41 +435,52 @@ static bool compile_simple_expr(Lexer *l, Expr *result)
   if (l->current.kind == TOKEN_FN) {
     return compile_lambda(l, result);
   }
+  result->loc = l->current.start;
   if (l->current.kind == '(') {
     if (!prefetch_not_none(l))    return false;
     if (!compile_expr(l, result)) return false;
     if (!expect_token(l, ')'))    return false;
     if (!prefetch_not_none(l))    return false;
-  } else if (l->current.kind == '&') {
-    Cursor loc = l->current.start;
-    if (!prefetch_not_none(l))  return false;
-    bool mutable = false;
-    if (l->current.kind == TOKEN_MUT) {
-      if (!prefetch_not_none(l)) return false;
-      mutable = true;
-    }
-    Expr inner = {0};
-    if (!compile_simple_expr(l, &inner)) return false;
-    if (inner.kind != EXPR_NAME && inner.kind != EXPR_DREF) {
-      pcompile_info(inner.loc, "error: this cannot be referenced.\n");
-      return false;
-    }
-
-    result->loc = loc;
-    result->kind = EXPR_REF;
-    result->ref.mutable = mutable;
-    result->ref.inner = arena_copy(inner);
-  } else if (l->current.kind == '*') {
-    Cursor loc = l->current.start;
-    if (!prefetch_not_none(l))  return false;
-    Expr inner = {0};
-    if (!compile_simple_expr(l, &inner)) return false;
-
-    result->loc = loc;
-    result->kind  = EXPR_DREF;
-    result->deref = arena_copy(inner);
   } else if (l->current.kind == '[') {
-    TODO("");
+    if (!prefetch_not_none(l))  return false;
+    result->kind     = EXPR_ARR_INIT;
+    // these must be reset
+    // it is a little hard to debug
+    // if the outer function forget to initialize it
+    result->arr_init.items    = NULL;
+    result->arr_init.count    = 0;
+    result->arr_init.capacity = 0;
+    Expr item = {0};
+    if (!compile_expr(l, &item)) return false;
+    da_append(&result->arr_init, item);
+
+    switch (l->current.kind) {
+    case ']': break;
+    case ';':
+      if (!prefetch_not_none(l))   return false;
+      if (!compile_expr(l, &item)) return false;
+      result->arr_init.repeat = arena_copy(item);
+      break;
+    case ',':
+      if (!prefetch_not_none(l))         return false;
+      while (l->current.kind != ']') {
+        if (!compile_expr(l, &item))     return false;
+        da_append(&result->arr_init, item);
+        if (!expect_tokens(l, ',', ']')) return false;
+        if (l->current.kind == ',') {
+          if (!prefetch_not_none(l))     return false;
+        }
+      }
+      break;
+    default:
+      pcompile_info(l->current.start, "error: unexpected token in array.\n");
+      pcompile_info(result->loc, "info: two available format of an array is "
+                    "`[item; count]` and `[item0, item1, item2, ...]`.\n");
+      return false;
+      break;
+    }
+    if (!expect_tokens(l, ']')) return false;
+    if (!prefetch_not_none(l))  return false;
   } else {
     if (!expr_atom(l->current, result)) return false;
     if (!prefetch_not_none(l))          return false;
@@ -454,15 +488,56 @@ static bool compile_simple_expr(Lexer *l, Expr *result)
   return true;
 }
 
-static bool compile_invoke(Lexer *l, Expr *result) {
+static bool compile_expr_suffix(Lexer *l, Expr *result) {
   if (!compile_simple_expr(l, result)) return false;
-  while (l->current.kind == '(') {
-    Expr fn = *result;
-    Expr_List args = {0};
-    if (!compile_invoke_args(l, &args)) return false;
-    result->kind = EXPR_INVOKE;
-    result->invoke.fn = arena_copy(fn);
-    result->invoke.args = args;
+  while (l->current.kind == '(' || l->current.kind == '[') {
+    if (l->current.kind == '(') {
+      Expr fn = *result;
+      Expr_List args = {0};
+      if (!compile_invoke_args(l, &args)) return false;
+      result->kind = EXPR_INVOKE;
+      result->invoke.fn = arena_copy(fn);
+      result->invoke.args = args;
+    } else {
+      Expr arr   = *result;
+      Expr index = {0};
+      if (!prefetch_not_none(l))    return false;
+      if (!compile_expr(l, &index)) return false;
+      result->kind = EXPR_ARR_ITEM;
+      result->arr_item.arr   = arena_copy(arr);
+      result->arr_item.index = arena_copy(index);
+      if (!expect_token(l, ']'))    return false;
+      if (!prefetch_not_none(l))    return false;
+    }
+  }
+
+  return true;
+}
+
+static bool compile_expr_prefix(Lexer *l, Expr *result) {
+  result->loc = l->current.start;
+  if (l->current.kind == '&') {
+    if (!prefetch_not_none(l))  return false;
+    bool mutable = false;
+    if (l->current.kind == TOKEN_MUT) {
+      if (!prefetch_not_none(l)) return false;
+      mutable = true;
+    }
+    Expr inner = {0};
+    if (!compile_expr_prefix(l, &inner)) return false;
+
+    result->kind = EXPR_REF;
+    result->ref.mutable = mutable;
+    result->ref.inner = arena_copy(inner);
+  } else if (l->current.kind == '*') {
+    if (!prefetch_not_none(l))  return false;
+    Expr inner = {0};
+    if (!compile_expr_prefix(l, &inner)) return false;
+
+    result->kind  = EXPR_DREF;
+    result->deref = arena_copy(inner);
+  } else {
+    return compile_expr_suffix(l, result);
   }
 
   return true;
@@ -514,7 +589,8 @@ static const struct {
 #define BINOP_COUNT 0 BINOP_LEVEL_MAPPER(BINOP_COUNT_IMPL)
 #define BINOP_COUNT_IMPL(X) + ARRAY_LEN(X)
 
-static_assert(__binop_kind_count == BINOP_COUNT,
+// binop_lea is only used in compiler, and have no BINOP_LEVEL
+static_assert(__binop_kind_count == BINOP_COUNT + 1,
               "introduced more binop kinds");
 #undef BINOP_COUNT
 #undef BINOP_COUNT_IMPL
@@ -528,25 +604,30 @@ const char *binop_name(BinopKind kind)
       }
     }
   }
+  if (kind == BINOP_LEA) return "lea";
   UNREACHABLE("");
+}
+
+static bool binop_matched(int token_kind, size_t level, Binop_Msg *matched)
+{
+  assert(level <= ARRAY_LEN(binop_level));
+  da_foreach(const Binop_Msg, msg, &binop_level[level]) {
+    if (token_kind == msg->token_kind) {
+      *matched = *msg;
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool compile_binop(Lexer *l, Expr *result, size_t level) {
   assert(level <= ARRAY_LEN(binop_level));
   if (level == ARRAY_LEN(binop_level)) {
-    return compile_invoke(l, result);
+    return compile_expr_prefix(l, result);
   }
   if (!compile_binop(l, result, level + 1)) return false;
-  while (true) {
-    const Binop_Msg *match = NULL;
-    da_foreach(const Binop_Msg, msg, &binop_level[level]) {
-      if (l->current.kind == msg->token_kind) {
-        match = msg;
-        break;
-      }
-    }
-    if (match == NULL) break;
-
+  Binop_Msg matched = {0};
+  while (binop_matched(l->current.kind, level, &matched)) {
     if (!prefetch_not_none(l)) return false;
 
     Expr lhs = *result;
@@ -555,7 +636,7 @@ static bool compile_binop(Lexer *l, Expr *result, size_t level) {
 
     result->kind = EXPR_BINOP;
     result->loc  = lhs.loc;
-    result->binop.kind = match->binop_kind;
+    result->binop.kind = matched.binop_kind;
     result->binop.lhs  = arena_copy(lhs);
     result->binop.rhs  = arena_copy(rhs);
   }
@@ -565,12 +646,12 @@ static bool compile_binop(Lexer *l, Expr *result, size_t level) {
 bool compile_expr(Lexer *l, Expr *result)
 {
   // EXPR   :: CMP
-  // CMP    :: ADD | ADD == CMP | ADD != CMP | ADD < CMP | ADD > CMP | ADD <= CMP | ADD >= CMP
+  // CMP    :: ADD | ADD == CMP | ADD != CMP
+  //         | ADD < CMP | ADD > CMP | ADD <= CMP | ADD >= CMP
   // ADD    :: MUL | MUL + ADD | MUL - ADD
-  // MUL    :: SIMPLE | SIMPLE * MUL | SIMPLE / MUL | SIMPLE % MUL
-  // SIMPLE :: ATOM | INVOKE | ( EXPR )
+  // MUL    :: SUFFIX | SUFFIX * MUL | SUFFIX / MUL | SUFFIX % MUL
+  // SUFFIX :: ATOM | SUFFIX ( ARGS ) | SUFFIX [ EXPR ] | SUFFIX ( )
   // ATOM   :: STR | INT | ID
-  // INVOKE :: EXPR ( ARGS )
   // ARGS   :: EXPR | EXPR , ARGS
   return compile_binop(l, result, 0);
 }

@@ -117,7 +117,6 @@ const char *binop_name(BinopKind kind);
 
 typedef struct {
   OpKind kind;
-  Cursor loc;
   union {
     OpInvoke invoke;
     Arg ret_val;
@@ -530,9 +529,9 @@ static bool get_id_value(String_View name, Cursor loc, Arg *arg, Scope *sp, Gen_
   }
 }
 
-static bool invoke_available(Cursor loc, AST_Invoke *invoke, Scope *sp);
+static bool invoke_available(Cursor loc, AST_Invoke *invoke, Scope *sp, Gen_Context *ctx);
 
-static bool detect_binop_type(Expr *expr, Scope *sp, TypeExpr expected);
+static bool detect_binop_type(Expr *expr, Scope *sp, Gen_Context *ctx, TypeExpr expected);
 
 static bool is_type_int(TypeKind kind)
 {
@@ -550,17 +549,20 @@ static void detect_intlit_type(Expr *expr, TypeExpr expected)
   }
 }
 
-static bool detect_expr_type(Expr *expr, Scope *sp, TypeExpr expected)
+static bool expr_eval(Expr* expr, Scope *sp, Gen_Context *ctx, Arg *val);
+
+static bool detect_expr_type(Expr *expr, Scope *sp, Gen_Context *ctx, TypeExpr expected)
 {
   if (expr->type.kind == TYPE_UNKNOWN) {
-    static_assert(__expr_kind_count == 9, "introduced more expr kinds");
+    static_assert(__expr_kind_count == 10, "introduced more expr kinds");
     switch (expr->kind) {
     case EXPR_REF:
-      if (!detect_expr_type(expr->ref.inner, sp, type_unknown())) return false;
+      if (!detect_expr_type(expr->ref.inner, sp, ctx, type_unknown()))
+        return false;
       expr->type = type_ptr(expr->ref.inner->type, expr->ref.mutable);
       break;
     case EXPR_DREF:
-      if (!detect_expr_type(expr->deref, sp, type_unknown())) return false;
+      if (!detect_expr_type(expr->deref, sp, ctx, type_unknown())) return false;
       if (expr->deref->type.kind != TYPE_PTR) {
         pcompile_info(expr->loc,
                       "error: this expression is not a pointer, "
@@ -570,7 +572,7 @@ static bool detect_expr_type(Expr *expr, Scope *sp, TypeExpr expected)
       expr->type = *expr->deref->type.ptr.inner;
       break;
     case EXPR_BINOP:
-      if (!detect_binop_type(expr, sp, expected)) return false;
+      if (!detect_binop_type(expr, sp, ctx, expected)) return false;
       break;
     case EXPR_NAME: {
       SymSearchResult r = sym_search(sp, expr->name);
@@ -588,7 +590,7 @@ static bool detect_expr_type(Expr *expr, Scope *sp, TypeExpr expected)
       }
     } break;
     case EXPR_INVOKE:
-      if (!invoke_available(expr->loc, &expr->invoke, sp)) return false;
+      if (!invoke_available(expr->loc, &expr->invoke, sp, ctx)) return false;
       expr->type = *expr->invoke.fn->type.fn.ret;
       break;
     case EXPR_INT:
@@ -598,21 +600,57 @@ static bool detect_expr_type(Expr *expr, Scope *sp, TypeExpr expected)
       TypeExpr item_expected = expected.kind == TYPE_ARRAY?
         *expected.arr.inner : type_unknown();
       assert(expr->arr_init.count != 0);
-      if (!detect_expr_type(&da_first(&expr->arr_init), sp, item_expected))
+      if (!detect_expr_type(&da_first(&expr->arr_init), sp, ctx, item_expected))
         return false;
       // this is useful if item_expected.kind == TYPE_UNKNOWN.
       // Otherwise, it is useless because
       // da_first(&expr->arr_init).type == item_expected.
       item_expected = da_first(&expr->arr_init).type;
-      if (!expr->arr_init.repeat) {
-        for (size_t i = 1; i < expr->arr_init.count; ++i) {
-          if (!detect_expr_type(&expr->arr_init.items[i], sp, item_expected))
-            return false;
-        }
-      }
       expr->type.kind = TYPE_ARRAY;
       expr->type.arr.inner = &da_first(&expr->arr_init).type;
-      expr->type.arr.count = expr->arr_init.count;
+      if (expr->arr_init.repeat == NULL) {
+        for (size_t i = 1; i < expr->arr_init.count; ++i) {
+          if (!detect_expr_type(&expr->arr_init.items[i], sp, ctx, item_expected))
+            return false;
+        }
+        expr->type.arr.count = expr->arr_init.count;
+      } else {
+        if (!detect_expr_type(expr->arr_init.repeat, sp, ctx, type_unknown()))
+          return false;
+        if (!is_type_int(expr->arr_init.repeat->type.kind)) {
+          pcompile_info(expr->arr_init.repeat->loc,
+                        "error: the length of a array must be a number.\n");
+          return false;
+        }
+        Arg count = {0};
+        if (!expr_eval(expr->arr_init.repeat, sp, ctx, &count)) return false;
+
+        assert(count.kind == ARG_LIT_INT);
+        if (count.num_int <= 0) {
+          pcompile_info(expr->arr_init.repeat->loc,
+                        "error: the length of an array must greater than 0.\n");
+          return false;
+        }
+        expr->type.arr.count = count.num_int;
+      }
+      expr->type.size = expr->type.arr.inner->size * expr->type.arr.count;
+    } break;
+    case EXPR_ARR_ITEM: {
+      if (!detect_expr_type(expr->arr_item.arr, sp, ctx, type_unknown()))
+        return false;
+      if (expr->arr_item.arr->type.kind != TYPE_ARRAY) {
+        pcompile_info(expr->arr_item.arr->loc,
+                     "error: this thing cannot be indexed.\n");
+        return false;
+      }
+      if (!detect_expr_type(expr->arr_item.index, sp, ctx, type_unknown()))
+        return false;
+      if (!is_type_int(expr->arr_item.index->type.kind)) {
+        pcompile_info(expr->arr_item.index->loc,
+                      "error: the index of array must be a integer.\n");
+        return false;
+      }
+      expr->type = *expr->arr_item.arr->type.arr.inner;
     } break;
     case EXPR_STR:
     case EXPR_LAMBDA:
@@ -693,7 +731,7 @@ static bool detect_compiletime_binop_type(Expr *expr, TypeExpr expected)
   return ok;
 }
 
-static bool detect_binop_type(Expr *expr, Scope *sp, TypeExpr expected)
+static bool detect_binop_type(Expr *expr, Scope *sp, Gen_Context *ctx, TypeExpr expected)
 {
   assert(expr->kind == EXPR_BINOP && expr->type.kind == TYPE_UNKNOWN);
   bool ok = true;
@@ -706,17 +744,17 @@ static bool detect_binop_type(Expr *expr, Scope *sp, TypeExpr expected)
   Expr *rhs = expr->binop.rhs;
 
   bool supported = false;
-  static_assert(__binop_kind_count == 11, "introduced more binop kinds");
+  static_assert(__binop_kind_count == 12, "introduced more binop kinds");
   switch(expr->binop.kind) {
   case BINOP_MUL:
   case BINOP_DIV:
   case BINOP_MOD: {
     if (lhs->kind != EXPR_INT) {
-      if (!detect_expr_type(lhs, sp, type_unknown())) ok = false;
-      if (!detect_expr_type(rhs, sp, lhs->type)) ok = false;
+      if (!detect_expr_type(lhs, sp, ctx, type_unknown())) ok = false;
+      if (!detect_expr_type(rhs, sp, ctx, lhs->type)) ok = false;
     } else {
-      if (!detect_expr_type(rhs, sp, type_unknown())) ok = false;
-      if (!detect_expr_type(lhs, sp, rhs->type)) ok = false;
+      if (!detect_expr_type(rhs, sp, ctx, type_unknown())) ok = false;
+      if (!detect_expr_type(lhs, sp, ctx, rhs->type)) ok = false;
     }
     supported = is_type_int(lhs->type.kind) && type_eq(&lhs->type, &rhs->type);
     expr->type = lhs->type;
@@ -724,18 +762,18 @@ static bool detect_binop_type(Expr *expr, Scope *sp, TypeExpr expected)
   case BINOP_ADD:
   case BINOP_SUB: {
     if (lhs->kind != EXPR_INT) {
-      if (!detect_expr_type(lhs, sp, type_unknown())) ok = false;
+      if (!detect_expr_type(lhs, sp, ctx, type_unknown())) ok = false;
       if (lhs->type.kind == TYPE_PTR) {
-        if (!detect_expr_type(rhs, sp, type_unknown())) ok = false;
+        if (!detect_expr_type(rhs, sp, ctx, type_unknown())) ok = false;
       } else {
-        if (!detect_expr_type(rhs, sp, lhs->type)) ok = false;
+        if (!detect_expr_type(rhs, sp, ctx, lhs->type)) ok = false;
       }
     } else {
-      if (!detect_expr_type(rhs, sp, type_unknown())) ok = false;
+      if (!detect_expr_type(rhs, sp, ctx, type_unknown())) ok = false;
       if (rhs->type.kind == TYPE_PTR) {
-        if (!detect_expr_type(lhs, sp, type_unknown())) ok = false;
+        if (!detect_expr_type(lhs, sp, ctx, type_unknown())) ok = false;
       } else {
-        if (!detect_expr_type(lhs, sp, rhs->type)) ok = false;
+        if (!detect_expr_type(lhs, sp, ctx, rhs->type)) ok = false;
       }
     }
     supported =
@@ -751,11 +789,11 @@ static bool detect_binop_type(Expr *expr, Scope *sp, TypeExpr expected)
   case BINOP_LE:
   case BINOP_GE: {
     if (lhs->kind != EXPR_INT) {
-      if (!detect_expr_type(lhs, sp, type_unknown())) ok = false;
-      if (!detect_expr_type(rhs, sp, lhs->type)) ok = false;
+      if (!detect_expr_type(lhs, sp, ctx, type_unknown())) ok = false;
+      if (!detect_expr_type(rhs, sp, ctx, lhs->type)) ok = false;
     } else {
-      if (!detect_expr_type(rhs, sp, type_unknown())) ok = false;
-      if (!detect_expr_type(lhs, sp, rhs->type)) ok = false;
+      if (!detect_expr_type(rhs, sp, ctx, type_unknown())) ok = false;
+      if (!detect_expr_type(lhs, sp, ctx, rhs->type)) ok = false;
     }
     supported = type_eq(&lhs->type, &rhs->type);
     expr->type = type_bool();
@@ -775,9 +813,9 @@ static bool detect_binop_type(Expr *expr, Scope *sp, TypeExpr expected)
   return ok;
 }
 
-static bool invoke_available(Cursor loc, AST_Invoke *invoke, Scope *sp)
+static bool invoke_available(Cursor loc, AST_Invoke *invoke, Scope *sp, Gen_Context *ctx)
 {
-  if (!detect_expr_type(invoke->fn, sp, type_unknown())) return false;
+  if (!detect_expr_type(invoke->fn, sp, ctx, type_unknown())) return false;
   if (invoke->fn->type.kind != TYPE_FN) {
     pcompile_info(loc, "error: here expected a function but got ");
     dump_type_expr(&invoke->fn->type, stderr);
@@ -804,41 +842,114 @@ static bool invoke_available(Cursor loc, AST_Invoke *invoke, Scope *sp)
     if (i < fn_type.args.count)
       expect = fn_type.args.items[i];
 
-    if (!detect_expr_type(&invoke->args.items[i], sp, expect)) ok = false;
+    if (!detect_expr_type(&invoke->args.items[i], sp, ctx, expect)) ok = false;
   }
   return ok;
 }
 
-static bool expr_to_ir(Expr *expr, Scope *sp, Gen_Context *ctx);
+static bool expr_to_val(Expr *expr, Scope *sp, Gen_Context *ctx, Arg *result);
+static bool expr_to_addr(Expr *expr, Scope *sp, Gen_Context *ctx, Reg *result);
 
-static bool expr_to_arg(Expr *expr, Scope *sp, Gen_Context *ctx, Arg *result)
+static Op *gen_invoke_ir(AST_Invoke *invoke, Scope *sp, Gen_Context *ctx)
+{
+  Op op = {.kind = OP_INVOKE};
+  if (!expr_to_val(invoke->fn, sp, ctx, &op.invoke.fn))
+    return NULL;
+
+  da_foreach(Expr, expr_arg, &invoke->args) {
+    Arg arg = {0};
+    if (!expr_to_val(expr_arg, sp, ctx, &arg)) return NULL;
+    da_append(&op.invoke.args, arg);
+  }
+  da_append(&ctx->fn->fn_body, op);
+  return &da_last(&ctx->fn->fn_body);
+}
+
+static Reg array_item_addr(Reg arr, Arg index, Gen_Context *ctx)
+{
+  assert(arr.type.kind            == TYPE_PTR);
+  assert(arr.type.ptr.inner->kind == TYPE_ARRAY);
+
+  TypeExpr item_addr_type = type_ptr(*arr.type.ptr.inner->arr.inner, false);
+
+  Op get_addr = {.kind = OP_BINOP};
+  get_addr.binop.kind        = BINOP_LEA;
+  get_addr.binop.lhs.kind    = ARG_REG;
+  get_addr.binop.lhs.reg     = arr;
+  get_addr.binop.lhs.type    = item_addr_type;
+  get_addr.binop.rhs         = index;
+  get_addr.binop.dst         = alloc_reg(&ctx->fn->regs, item_addr_type, false);
+  da_append(&ctx->fn->fn_body, get_addr);
+
+  return get_addr.binop.dst;
+}
+
+static void set_array_item(Reg arr, Arg index, Arg val, Gen_Context *ctx)
+{
+  assert(arr.type.kind            == TYPE_PTR);
+  assert(arr.type.ptr.inner->kind == TYPE_ARRAY);
+
+  Op set_item = {.kind = OP_STORE};
+  set_item.store.reg = array_item_addr(arr, index, ctx);;
+  set_item.store.arg = val;
+  da_append(&ctx->fn->fn_body, set_item);
+}
+
+static Arg num_lit(int64_t num)
+{
+  return (Arg) {
+    .kind      = ARG_LIT_INT,
+    .num_int   = num,
+    .type      = type_int(TYPE_UINT, 8),
+  };
+}
+
+static bool fill_array(Expr *expr, Reg arr, Scope *sp, Gen_Context *ctx)
+{
+  assert(expr->kind == EXPR_ARR_INIT);
+  assert(expr->type.kind == TYPE_ARRAY);
+  size_t size = expr->type.arr.count;
+  assert(size != 0);
+
+  if (expr->arr_init.repeat == NULL) {
+    for (size_t i = 0; i < size; ++i) {
+      Arg item = {0};
+      if (!expr_to_val(&expr->arr_init.items[i], sp, ctx, &item)) return false;
+      set_array_item(arr, num_lit(i), item, ctx);
+    }
+  } else {
+    Arg item = {0};
+    if (!expr_to_val(expr->arr_init.items, sp, ctx, &item)) return false;
+    for (size_t i = 0; i < size; ++i) {
+      set_array_item(arr, num_lit(i), item, ctx);
+    }
+  }
+  return true;
+}
+
+static bool expr_to_val(Expr *expr, Scope *sp, Gen_Context *ctx, Arg *result)
 {
   result->loc  = expr->loc;
   result->type = expr->type;
 
-  static_assert(__expr_kind_count == 9, "introduced more expr kinds");
+  static_assert(__expr_kind_count == 10, "introduced more expr kinds");
   switch (expr->kind) {
+  case EXPR_ARR_ITEM:
   case EXPR_DREF: {
-    if (!expr_to_ir(expr, sp, ctx)) return false;
-    Op *load = &da_last(&ctx->fn->fn_body);
-    assert(load->kind == OP_LOAD);
+    Op op = { .kind = OP_LOAD };
+    if (!expr_to_addr(expr, sp, ctx, &op.load.src)) return false;
+    op.load.dst = alloc_reg(&ctx->fn->regs, expr->type, false);
+    da_append(&ctx->fn->fn_body, op);
+
     result->kind = ARG_REG;
-    result->reg = load->load.dst;
+    result->reg  = op.load.dst;
+
     return true;
   }
   case EXPR_REF: {
     Expr *refered = expr->ref.inner;
-    if (refered->kind == EXPR_NAME) {
-      Reg addr = {0};
-      if (!get_id_addr(refered->name, refered->loc, &addr, sp, ctx))
-        return false;
-      result->kind = ARG_REG;
-      result->reg = addr;
-    } else if (refered->kind == EXPR_DREF) {
-      if (!expr_to_arg(refered->deref, sp, ctx, result)) return false;
-    } else {
-      pcompile_info(expr->loc, "error: this cannot be referenced.\n");
-    }
+    result->kind = ARG_REG;
+    if (!expr_to_addr(refered, sp, ctx, &result->reg)) return false;
     return true;
   }
   case EXPR_NAME: {
@@ -854,31 +965,31 @@ static bool expr_to_arg(Expr *expr, Scope *sp, Gen_Context *ctx, Arg *result)
     result->num_int   = expr->integer;
     return true;
   case EXPR_INVOKE: {
-    if (!expr_to_ir(expr, sp, ctx)) return false;
-
-    Op *op = &da_last(&ctx->fn->fn_body);
-    assert(op->kind == OP_INVOKE);
-
+    Op *op = gen_invoke_ir(&expr->invoke, sp, ctx);
+    if (op == NULL) return false;
     op->invoke.ret_ignore = false;
-    op->invoke.ret = alloc_reg(&ctx->fn->regs, expr->type, false);
-    *result = (Arg) {
-      .kind = ARG_REG,
-      .reg  = op->invoke.ret,
-      .type = op->invoke.ret.type,
-    };
+    op->invoke.ret        = alloc_reg(&ctx->fn->regs, expr->type, false);
+
+    result->kind = ARG_REG;
+    result->reg  = op->invoke.ret;
+    result->type = op->invoke.ret.type;
     return true;
   }
   case EXPR_BINOP: {
-    if (!expr_to_ir(expr, sp, ctx)) return false;
+    Op op = {.kind = OP_BINOP};
+    op.binop.kind = expr->binop.kind;
 
-    Op *op = &da_last(&ctx->fn->fn_body);
-    assert(op->kind == OP_BINOP);
+    if (!expr_to_val(expr->binop.lhs, sp, ctx, &op.binop.lhs))
+      return false;
+    if (!expr_to_val(expr->binop.rhs, sp, ctx, &op.binop.rhs))
+      return false;
 
-    *result = (Arg) {
-      .kind = ARG_REG,
-      .type = op->binop.dst.type,
-      .reg  = op->binop.dst,
-    };
+    op.binop.dst = alloc_reg(&ctx->fn->regs, expr->type, false);
+    da_append(&ctx->fn->fn_body, op);
+
+    result->kind = ARG_REG;
+    result->type = op.binop.dst.type;
+    result->reg  = op.binop.dst;
     return true;
   }
   case EXPR_LAMBDA: {
@@ -886,65 +997,62 @@ static bool expr_to_arg(Expr *expr, Scope *sp, Gen_Context *ctx, Arg *result)
     result->fn   = push_fn(&expr->lambda, ctx, sp);
     return true;
   }
-  case EXPR_ARR_INIT:
-    TODO("");
-    break;
+  case EXPR_ARR_INIT: {
+    result->kind = ARG_REG;
+    if (!expr_to_addr(expr, sp, ctx, &result->reg)) return false;
+    return true;
+  } break;
   default: UNREACHABLE("");
   }
   return true;
 }
 
-static bool expr_to_ir(Expr *expr, Scope *sp, Gen_Context *ctx)
+static bool expr_to_addr(Expr *expr, Scope *sp, Gen_Context *ctx, Reg *result)
 {
-  Op op = { .loc = expr->loc };
-  static_assert(__expr_kind_count == 9, "introduced more expr kinds");
+  static_assert(__expr_kind_count == 10, "introduced more expr kinds");
   switch (expr->kind) {
-  case EXPR_INVOKE: {
-    if (!expr_to_arg(expr->invoke.fn, sp, ctx, &op.invoke.fn))
-      return false;
-
-    da_foreach(Expr, expr_arg, &expr->invoke.args) {
-      Arg arg = {0};
-      if (!expr_to_arg(expr_arg, sp, ctx, &arg)) return false;
-      da_append(&op.invoke.args, arg);
-    }
-
-    op.invoke.ret_ignore = true;
-    da_append(&ctx->fn->fn_body, op);
-  } break;
-  case EXPR_BINOP: {
-    op.kind = OP_BINOP;
-    op.binop.kind = expr->binop.kind;
-
-    if (!expr_to_arg(expr->binop.lhs, sp, ctx, &op.binop.lhs))
-      return false;
-    if (!expr_to_arg(expr->binop.rhs, sp, ctx, &op.binop.rhs))
-      return false;
-
-    op.binop.dst = alloc_reg(&ctx->fn->regs, expr->type, false);
-    da_append(&ctx->fn->fn_body, op);
-  } break;
   case EXPR_DREF: {
-    Arg src = {0};
-    if (!expr_to_arg(expr->deref, sp, ctx, &src))
-      return false;
-    assert(src.type.kind == TYPE_PTR);
-    assert(src.kind == ARG_REG);
-    Reg dst = alloc_reg(&ctx->fn->regs, *src.type.ptr.inner, false);
-    op.kind = OP_LOAD;
-    op.load.dst = dst;
-    op.load.src = src.reg;
+    Arg dref = {0};
+    if (!expr_to_val(expr->deref, sp, ctx, &dref)) return false;
+    assert(dref.kind == ARG_REG);
+    assert(dref.type.kind == TYPE_PTR);
+    *result = dref.reg;
+    return true;
+  }
+  case EXPR_NAME: {
+    if (!get_id_addr(expr->name, expr->loc, result, sp, ctx)) return false;
+    return true;
+  }
+  case EXPR_ARR_INIT: {
+    *result =  alloc_reg(&ctx->fn->regs,
+                                  type_ptr(expr->type, true),
+                                  false);
+    Op op = { .kind = OP_ALLOCA };
+    op.alloca.reg     = *result;
+    op.alloca.memsize = expr->type.size;
     da_append(&ctx->fn->fn_body, op);
+
+    if (!fill_array(expr, *result, sp, ctx)) return false;
+
+    return true;
   } break;
-  case EXPR_ARR_INIT:
-    TODO("");
-    break;
-  case EXPR_REF:
-  case EXPR_LAMBDA:
+  case EXPR_ARR_ITEM: {
+    Reg array = {0};
+    if (!expr_to_addr(expr->arr_item.arr, sp, ctx, &array)) return false;
+    Arg index = {0};
+    if (!expr_to_val(expr->arr_item.index, sp, ctx, &index)) return false;
+    *result = array_item_addr(array, index, ctx);
+    return true;
+  } break;
   case EXPR_STR:
-  case EXPR_NAME:
   case EXPR_INT:
-    break; // this doesn't need to generate an ir op currently.
+  case EXPR_INVOKE:
+  case EXPR_BINOP:
+  case EXPR_LAMBDA:
+  case EXPR_REF:
+    // TODO: report a better error message.
+    pcompile_info(expr->loc, "error: cannot get address of expr.\n");
+    return false;
   default: UNREACHABLE("");
   }
   return true;
@@ -966,7 +1074,7 @@ static size_t append_op_label(OpList *ops)
 static bool compiletime_eval_algebra(Arg lhs, Arg rhs, BinopKind op, Arg *val)
 {
   val->kind = ARG_LIT_INT;
-  static_assert(__binop_kind_count == 11, "introduced more binop kinds");
+  static_assert(__binop_kind_count == 12, "introduced more binop kinds");
   switch (op) {
   case BINOP_ADD:
     val->num_int = lhs.num_int + rhs.num_int;
@@ -991,7 +1099,7 @@ static bool compiletime_eval_algebra(Arg lhs, Arg rhs, BinopKind op, Arg *val)
 static bool compiletime_eval_cmp(Arg lhs, Arg rhs, BinopKind op, Arg *val)
 {
   val->kind = ARG_LIT_INT;
-  static_assert(__binop_kind_count == 11, "introduced more binop kinds");
+  static_assert(__binop_kind_count == 12, "introduced more binop kinds");
   switch (op) {
   case BINOP_EQ:
     val->num_int = lhs.num_int == rhs.num_int ? 1 : 0;
@@ -1019,7 +1127,7 @@ static bool compiletime_eval_cmp(Arg lhs, Arg rhs, BinopKind op, Arg *val)
 static bool expr_eval(Expr* expr, Scope *sp, Gen_Context *ctx, Arg *val)
 {
   val->type = expr->type;
-  static_assert(__expr_kind_count == 9, "introduced more expr kinds");
+  static_assert(__expr_kind_count == 10, "introduced more expr kinds");
   switch (expr->kind) {
   case EXPR_DREF:
   case EXPR_REF:
@@ -1033,13 +1141,16 @@ static bool expr_eval(Expr* expr, Scope *sp, Gen_Context *ctx, Arg *val)
   case EXPR_INT:
   case EXPR_STR:
   case EXPR_LAMBDA:
-    return expr_to_arg(expr, sp, ctx, val);
+    return expr_to_val(expr, sp, ctx, val);
   case EXPR_ARR_INIT:
     TODO("It is ok logically, but currently I can't implement it. "
-         "Maybe I need to ");
+         "Maybe I need to introduce new kind of argument.");
+    return false;
+  case EXPR_ARR_ITEM:
+    TODO("");
     return false;
   case EXPR_NAME:
-    if (!expr_to_arg(expr, sp, ctx, val)) return false;
+    if (!expr_to_val(expr, sp, ctx, val)) return false;
     if (val->kind == ARG_GLOBAL_VAR || val->kind == ARG_REG) {
       pcompile_info(val->loc,
                     "error: `"SV_Fmt"` is a runtime variable, which value is unkown at compiletime.\n",
@@ -1053,7 +1164,7 @@ static bool expr_eval(Expr* expr, Scope *sp, Gen_Context *ctx, Arg *val)
     Arg rhs = {0};
     if (!expr_eval(expr->binop.rhs, sp, ctx, &rhs)) return false;
 
-    static_assert(__binop_kind_count == 11, "introduced more binop kinds");
+    static_assert(__binop_kind_count == 12, "introduced more binop kinds");
     switch (expr->binop.kind) {
     case BINOP_ADD:
     case BINOP_SUB:
@@ -1079,31 +1190,21 @@ static bool expr_eval(Expr* expr, Scope *sp, Gen_Context *ctx, Arg *val)
 
 static bool stat_to_ir(Stat *stat, Scope *sp, Gen_Context *ctx)
 {
-  Op op = { .loc = stat->loc };
+  Op op = { 0 };
   static_assert(__stat_kind_count == 9, "introduced more stat kinds");
   switch (stat->kind) {
   case STAT_INVOKE: {
-    op.kind = OP_INVOKE;
-
-    if (!invoke_available(stat->loc, &stat->invoke, sp)) return false;
-    if (!expr_to_arg(stat->invoke.fn, sp, ctx, &op.invoke.fn))
-      return false;
-
-    da_foreach(Expr, stat_arg, &stat->invoke.args) {
-      Arg arg = {0};
-      if (!expr_to_arg(stat_arg, sp, ctx, &arg)) return false;
-      da_append(&op.invoke.args, arg);
-    }
-
-    op.invoke.ret_ignore = true;
-    da_append(&ctx->fn->fn_body, op);
+    if (!invoke_available(stat->loc, &stat->invoke, sp, ctx)) return false;
+    Op *o = gen_invoke_ir(&stat->invoke, sp, ctx);
+    if (o == NULL) return false;
+    o->invoke.ret_ignore = true;
   } break;
   case STAT_RET: {
     op.kind = OP_RETURN;
     if (stat->ret_val != NULL) {
-      if (!detect_expr_type(stat->ret_val, sp, *ctx->fn->type.fn.ret))
+      if (!detect_expr_type(stat->ret_val, sp, ctx, *ctx->fn->type.fn.ret))
         return false;
-      if (!expr_to_arg(stat->ret_val, sp, ctx, &op.ret_val))
+      if (!expr_to_val(stat->ret_val, sp, ctx, &op.ret_val))
         return false;
     } else {
       op.ret_val = (Arg) {.kind = ARG_NONE};
@@ -1118,12 +1219,12 @@ static bool stat_to_ir(Stat *stat, Scope *sp, Gen_Context *ctx)
   } break;
   case STAT_IF: {
     Arg cond = {0};
-    if (!detect_expr_type(stat->if_else.cond, sp, type_bool())) return false;
-    if (!expr_to_arg(stat->if_else.cond, sp, ctx, &cond))
+    if (!detect_expr_type(stat->if_else.cond, sp, ctx, type_bool()))
+      return false;
+    if (!expr_to_val(stat->if_else.cond, sp, ctx, &cond))
       return false;
 
     size_t jmp_else = append_op(&ctx->fn->fn_body, (Op) {
-        .loc = stat->if_else.cond->loc,
         .kind = OP_JMP_ELSE,
         .jmp = {.cond = cond},
       });
@@ -1156,10 +1257,10 @@ static bool stat_to_ir(Stat *stat, Scope *sp, Gen_Context *ctx)
 
     size_t break_begin = ctx->breaks.count;
     if (stat->for_loop.cond != NULL) {
-      if (!detect_expr_type(stat->for_loop.cond, new_sp, type_bool()))
+      if (!detect_expr_type(stat->for_loop.cond, new_sp, ctx, type_bool()))
         return false;
       Arg cond = {0};
-      if (!expr_to_arg(stat->for_loop.cond, new_sp, ctx, &cond)) return false;
+      if (!expr_to_val(stat->for_loop.cond, new_sp, ctx, &cond)) return false;
 
       size_t jmp_break = append_op(&ctx->fn->fn_body, (Op) {
           .kind = OP_JMP_ELSE,
@@ -1195,31 +1296,20 @@ static bool stat_to_ir(Stat *stat, Scope *sp, Gen_Context *ctx)
     da_append(&ctx->breaks, break_jmp);
   } break;
   case STAT_ASSIGN: {
-    if (!detect_expr_type(stat->assign.dst, sp, type_unknown())) return false;
+    if (!detect_expr_type(stat->assign.dst, sp, ctx, type_unknown()))
+      return false;
 
     TypeExpr expected = stat->assign.dst->type;
     assert(expected.kind != TYPE_UNKNOWN &&
            "the type of the destination in assignment must be known, "
            "this may be a bug in stat_to_ir ot detect_expr_type.");
-    if (!detect_expr_type(stat->assign.val, sp, expected)) return false;
+    if (!detect_expr_type(stat->assign.val, sp, ctx, expected)) return false;
     Arg src = {0};
-    if (!expr_to_arg(stat->assign.val, sp, ctx, &src))
-      return false;
+    if (!expr_to_val(stat->assign.val, sp, ctx, &src)) return false;
 
     Reg dst = {0};
-    if (stat->assign.dst->kind == EXPR_NAME) {
-      if (!get_id_addr(stat->assign.dst->name, stat->loc, &dst, sp, ctx))
-        return false;
-    } else if (stat->assign.dst->kind == EXPR_DREF) {
-      Arg arg = {0};
-      if (!expr_to_arg(stat->assign.dst->deref, sp, ctx, &arg))
-        return false;
-      assert(arg.kind == ARG_REG);
-      dst = arg.reg;
-    } else {
-      pcompile_info(stat->assign.dst->loc, "error: this is not assignable.\n");
-      return false;
-    }
+    if (!expr_to_addr(stat->assign.dst, sp, ctx, &dst)) return false;
+
     assert(dst.type.kind == TYPE_PTR);
     op.kind = OP_STORE;
     op.store.arg = src;
@@ -1234,10 +1324,12 @@ static bool stat_to_ir(Stat *stat, Scope *sp, Gen_Context *ctx)
                       SV_Arg(stat->def.name));
         return false;
       }
-      if (!detect_expr_type(stat->def.val, sp, type_unknown())) return false;
+      if (!detect_expr_type(stat->def.val, sp, ctx, type_unknown()))
+        return false;
       stat->def.type = stat->def.val->type;
     } else if (stat->def.val != NULL) {
-      if (!detect_expr_type(stat->def.val, sp, stat->def.type)) return false;
+      if (!detect_expr_type(stat->def.val, sp, ctx, stat->def.type))
+        return false;
     }
     static_assert(__def_kind_count == 2,
                   "introduced more def kinds");
@@ -1284,7 +1376,6 @@ static bool stat_to_ir(Stat *stat, Scope *sp, Gen_Context *ctx)
         Reg reg = alloc_reg(&ctx->fn->regs, type, false);
         Op alloca = {
           .kind = OP_ALLOCA,
-          .loc = stat->loc,
           .alloca = {
             .reg = reg,
             .memsize = stat->def.type.size,
@@ -1292,10 +1383,15 @@ static bool stat_to_ir(Stat *stat, Scope *sp, Gen_Context *ctx)
         };
         da_append(&ctx->fn->fn_body, alloca);
         if (stat->def.val != NULL) {
-          op.kind = OP_STORE;
-          op.store.reg = reg;
-          if (!expr_to_arg(stat->def.val, sp, ctx, &op.store.arg)) return false;
-          da_append(&ctx->fn->fn_body, op);
+          if (stat->def.val->kind == EXPR_ARR_INIT) {
+            fill_array(stat->def.val, reg, sp, ctx);
+          } else {
+            op.kind = OP_STORE;
+            op.store.reg = reg;
+            if (!expr_to_val(stat->def.val, sp, ctx, &op.store.arg))
+              return false;
+            da_append(&ctx->fn->fn_body, op);
+          }
         }
         Arg *arg = scope_add(sp, stat->def.name, stat->loc);
         if (arg == NULL) return false;

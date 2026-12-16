@@ -75,6 +75,7 @@ Arena *get_arena()
 Arena_Block *new_arena_block(size_t capacity)
 {
   Arena_Block *block = malloc(sizeof(Arena_Block) + capacity);
+  assert(block != NULL && "allocation failed");
   block->next     = NULL;
   block->capacity = capacity;
 
