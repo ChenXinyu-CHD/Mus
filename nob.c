@@ -100,7 +100,7 @@ int main(int argc, char **argv)
 {
   NOB_GO_REBUILD_URSELF(argc, argv);
 
-  char *self = nob_shift(argv, argc);
+  char *self = shift(argv, argc);
   thrd_start_t test_func = NULL;
 
   if (argc != 0) {

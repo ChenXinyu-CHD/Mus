@@ -7,6 +7,8 @@
 #include "lexer.h"
 #include "ir.h"
 
+#define BUILD_DIR ".build/"
+
 void append_str_lit(String_Builder *sb, String_View str)
 {
   sb_appendf(sb, "\""SV_Fmt"\"", SV_Arg(str));
@@ -490,17 +492,18 @@ String_Builder gen_code_x86_64_gas(const Program *prog)
   return sb;
 }
 
-bool build_x86_64_native(const char *filename, const Program *prog)
+bool build_x86_64_native(const char *dir, const char *filename, const Program *prog)
 {
   bool result;
   size_t mark = temp_save();
 
   String_Builder code = gen_code_x86_64_gas(prog);
-  char *asm_file = temp_sprintf("%s.s", filename);
+  char *asm_file = temp_sprintf(BUILD_DIR"%s.s", filename);
   if (!write_entire_file(asm_file, code.items, code.count)) return_defer(false);
 
   Cmd cmd = {0};
-  cmd_append(&cmd, "cc", "-o", filename, asm_file);
+  char *file = temp_sprintf("%s%s", dir, filename);
+  cmd_append(&cmd, "cc", "-o", file, asm_file);
   if(!cmd_run(&cmd)) return_defer(false);
 
   return_defer(true);
@@ -530,8 +533,10 @@ static struct {
   Target target;
   File_Paths files;
   const char *outfile;
+  const char *outdir;
   bool only_lexer;
   bool run;
+  bool noblog;
 } mcc_args;
 
 void usage(FILE *stream)
@@ -542,49 +547,53 @@ void usage(FILE *stream)
 
 bool parse_mcc_args(int argc, char **argv)
 {
-  mcc_args.program = argv[0];
+  mcc_args.program = shift(argv, argc);
   mcc_args.target  = TARGET_X86_64_NATIVE;
   mcc_args.outfile = NULL;
+  mcc_args.outdir  = "./";
+  mcc_args.noblog  = false;
 
   bool result = true;
 
-  int i = 1;
-  while (i < argc) {
-    if (*argv[i] != '-') {
-      da_append(&mcc_args.files, argv[i++]);
-    } else if (strcmp(argv[i], "-o") == 0) {
-      i += 1;
-      if (i >= argc || *argv[i] == '-') {
-        fprintf(stderr, "%s:error: missing filename after '-o'\n", mcc_args.program);
+  while (argc != 0) {
+    char *arg = shift(argv, argc);
+    if (*arg != '-') {
+      da_append(&mcc_args.files, arg);
+    } else if (strcmp(arg, "-o") == 0) {
+      mcc_args.outfile = shift(argv, argc);
+      if (mcc_args.outfile == NULL || *mcc_args.outfile == '-') {
+        fprintf(stderr, "%s:error: missing filename after '-o'\n",
+                mcc_args.program);
         result = false;
-      } else {
-        mcc_args.outfile = argv[i++];
+        continue;
       }
-    } else if (strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--target") == 0) {
-      i += 1;
-      if (i >= argc || *argv[i] == '-') {
-        fprintf(stderr, "%s:error: missing a target after '%s'", mcc_args.program, argv[i - 1]);
+    } else if (strcmp(arg, "-t") == 0 || strcmp(arg, "--target") == 0) {
+      char *target = shift(argv, argc);
+      if (target == NULL || *target == '-') {
+        fprintf(stderr, "%s:error: missing a target after '%s'\n",
+                mcc_args.program, arg);
         result = false;
+        continue;
       }
 
       size_t j = 0;
       for (; j < ARRAY_LEN(TARGETS); ++j) {
-        if (strcmp(TARGETS[j].name, argv[i]) == 0) {
+        if (strcmp(TARGETS[j].name, target) == 0) {
           mcc_args.target = TARGETS[j].target;
-          i += 1;
           break;
         }
       }
       if (j >= ARRAY_LEN(TARGETS)) {
-        fprintf(stderr, "%s:error: Unsupported target '%s'\n", mcc_args.program, argv[i]);
+        fprintf(stderr, "%s:error: Unsupported target '%s'\n",
+                mcc_args.program, target);
         result = false;
       }
-    } else if (strcmp(argv[i], "-l") == 0) {
+    } else if (strcmp(arg, "-l") == 0) {
       mcc_args.only_lexer = true;
-      i += 1;
-    } else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--run")) {
+    } else if (strcmp(arg, "-r") == 0 || strcmp(arg, "--run") == 0) {
       mcc_args.run = true;
-      i += 1;
+    } else if (strcmp(arg, "--nob-log") == 0) {
+      mcc_args.noblog = true;
     }
   }
 
@@ -593,16 +602,23 @@ bool parse_mcc_args(int argc, char **argv)
     return false;
   }
 
+  if (!result) return false;
+
   if (mcc_args.outfile == NULL) {
     char *outfile = temp_file_name(mcc_args.files.items[0]);
     char *ext = strrchr(outfile, '.');
     if (ext != NULL) {
       *ext = '\0';
+    } else {
+      outfile = "a.out";
     }
     mcc_args.outfile = outfile;
+    if (mcc_args.run) {
+      mcc_args.outdir  = BUILD_DIR;
+    }
   }
 
-  return result;
+  return true;
 }
 
 bool dump_all_tokens(Lexer *l)
@@ -633,6 +649,10 @@ int main(int argc, char **argv)
 
   int result = 0;
 
+  if (!mcc_args.noblog) {
+    set_log_handler(null_log_handler);
+  }
+
   if (mcc_args.files.count > 1) {
     TODO("support multiple files");
   }
@@ -644,6 +664,12 @@ int main(int argc, char **argv)
   if (mcc_args.only_lexer) {
     return_defer(dump_all_tokens(&lexer)? 0 : 1);
   }
+
+  if (!mkdir_if_not_exists(BUILD_DIR)) {
+    fprintf(stderr, "failed to create "BUILD_DIR" directory");
+    return 1;
+  }
+
 
   Program *prog = compile_program(&lexer);
   if (prog == NULL) {
@@ -658,14 +684,14 @@ int main(int argc, char **argv)
     if(!build_ir(mcc_args.outfile, prog)) return_defer(1);
     break;
   case TARGET_X86_64_NATIVE:
-    if (!build_x86_64_native(mcc_args.outfile, prog)) return_defer(1);
+    if (!build_x86_64_native(mcc_args.outdir, mcc_args.outfile, prog)) return_defer(1);
     break;
   default: UNREACHABLE("target");
   }
 
   if (mcc_args.run) {
     Cmd cmd = {0};
-    cmd_append(&cmd, temp_sprintf("./%s", mcc_args.outfile));
+    cmd_append(&cmd, temp_sprintf("%s%s", mcc_args.outdir, mcc_args.outfile));
     int result = cmd_run(&cmd);
     da_free(cmd);
     return_defer(result);
