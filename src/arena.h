@@ -135,11 +135,23 @@ void *arena_calloc(size_t n, size_t size)
 
 void *arena_realloc(void *ptr, size_t new_size)
 {
-  void *new_ptr = arena_alloc(new_size);
-  if (ptr != NULL) {
-    Arena_Slot *slot = ptr - sizeof(Arena_Slot);
-    memcpy(new_ptr, ptr, slot->size);
+  if (ptr == NULL) return arena_alloc(new_size);
+
+  Arena_Slot *slot = ptr - sizeof(Arena_Slot);
+  size_t      size = slot->size;
+
+  void *end = &slot->data[size];
+  void *top = &current_arena->end->data[current_arena->used];
+  if (top == end) {
+    current_arena->used -= sizeof(Arena_Slot) + size;
   }
+
+  void *new_ptr = arena_alloc(new_size);
+  if (ptr == NULL || ptr == new_ptr) return new_ptr;
+
+  size_t copy_size = size < new_size ? size : new_size;
+  memcpy(new_ptr, ptr, copy_size);
+
   return new_ptr;
 }
 
@@ -161,12 +173,14 @@ void arena_reset(Arena *a)
 
 void arena_rewind(Arena *a, Arena_Mark m)
 {
+  assert(a);
   a->end  = m.end;
   a->used = m.used;
 }
 
 void arena_free(Arena *a)
 {
+  assert(a);
   Arena_Block *b = a->begin;
   while (b) {
     Arena_Block *b0 = b;
@@ -179,6 +193,7 @@ void arena_free(Arena *a)
 
 void arena_trim(Arena *a)
 {
+  assert(a);
   Arena_Block *b = a->end->next;
   while (b) {
     Arena_Block *b0 = b;
