@@ -1154,7 +1154,7 @@ NOBDEF void nob__go_rebuild_urself(int argc, char **argv, const char *source_pat
 }
 
 static size_t nob_temp_size = 0;
-static char nob_temp[NOB_TEMP_CAPACITY] = {0};
+thread_local char nob_temp[NOB_TEMP_CAPACITY] = {0};
 
 NOBDEF bool nob_mkdir_if_not_exists(const char *path)
 {
