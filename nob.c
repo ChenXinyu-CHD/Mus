@@ -7,6 +7,8 @@
 #define SRC_DIR  "example/"
 #define TEST_DIR "tests/"
 
+static const char *cc;
+
 typedef struct {
   String_Builder *items;
   size_t count;
@@ -25,31 +27,69 @@ bool collect_tests(Nob_Walk_Entry entry) {
   return true;
 }
 
-int test(void *arg) {
-  int result = 0;
-  String_Builder cmd_out = {0};
-  String_Builder cmd_expect = {0};
+const char *path_ref_to_src_dir(const char *filename)
+{
+  String_View sv = sv_from_cstr(filename);
+  if (!sv_chop_prefix(&sv, SVLIT("../"SRC_DIR)))
+    UNREACHABLE("file must in "SRC_DIR);
+  return sv.data;
+}
+
+const char *temp_outfile(const char *filename, const char* prefix, const char *ext)
+{
+  const char *refpath = path_ref_to_src_dir(filename);
+  const char *result  = temp_sprintf("../%s%s%s", prefix, refpath, ext);
+  const char *dir     = temp_dir_name(result);
+  if (!mkdir_if_not_exists(dir)) return NULL;
+
+  return result;
+}
+
+bool build_run_test(const char *filename, const char *outfile)
+{
+  bool result = true;
   Cmd cmd = {0};
 
+  char *name   = temp_file_name(filename);
+  String_View name_sv = sv_from_cstr(name);
+  if (sv_ends_with_cstr(name_sv, ".mus")) {
+    cmd_append(&cmd, "../mcc", "-r", filename);
+    cmd_run(&cmd, .stdout_path = outfile, .stderr_path = outfile);
+  } else if (sv_ends_with_cstr(name_sv, ".c")) {
+    const char *exec = temp_outfile(filename, WORK_DIR, ".exe");
+    if (exec == NULL) return_defer(false);
+
+    cmd_append(&cmd, cc, "-Wall", "-Wextra", "-fsanitize=undefined");
+    cmd_append(&cmd, "-I../3rd", "-I../src");
+    cmd_append(&cmd, "-o", exec, filename);
+    if (!cmd_run(&cmd)) return_defer(false);
+
+    cmd_append(&cmd, exec);
+    cmd_run(&cmd, .stdout_path = outfile, .stderr_path = outfile);
+  } else {
+    return_defer(false);
+  }
+ defer:
+  da_free(cmd);
+  return result;
+}
+
+int test(void *arg) {
+  int result = 0;
   String_Builder *path = arg;
+  String_Builder sb_out = {0};
+  String_Builder sb_expect = {0};
 
-  String_View choped = sb_to_sv(*path);
-  if (!sv_chop_prefix(&choped, SVLIT(SRC_DIR)))
-    UNREACHABLE("file must in "SRC_DIR);
+  const char *expect = temp_outfile(path->items, TEST_DIR, ".out");
+  if (expect == NULL) return_defer(1);
+  const char *out    = temp_outfile(path->items, WORK_DIR, ".out");
+  if (out    == NULL) return_defer(1);
+  if (!build_run_test(path->items, out)) return_defer(1);
 
-  char *code   = temp_sprintf("../"SRC_DIR SV_Fmt, SV_Arg(choped));
-  char *name   = temp_file_name(path->items);
+  if (!read_entire_file(out,    &sb_out))    return_defer(1);
+  if (!read_entire_file(expect, &sb_expect)) return_defer(1);
 
-  char *expect = temp_sprintf("../"TEST_DIR SV_Fmt".out", SV_Arg(choped));
-  char *out    = temp_sprintf("../"WORK_DIR"%d.out", rand());
-
-  cmd_append(&cmd, "../mcc", "-r", code);
-  cmd_run(&cmd, .stdout_path = out, .stderr_path = out);
-
-  if (!read_entire_file(out, &cmd_out))       return_defer(1);
-  if (!read_entire_file(expect, &cmd_expect)) return_defer(1);
-
-  if (sv_eq(sb_to_sv(cmd_out), sb_to_sv(cmd_expect))) {
+  if (sv_eq(sb_to_sv(sb_out), sb_to_sv(sb_expect))) {
     nob_log(NOB_INFO, SV_Fmt"...ok\n", SV_Arg(sb_to_sv(*path)));
     return_defer(0);
   } else {
@@ -59,11 +99,8 @@ int test(void *arg) {
 
   return_defer(0);
  defer:
-  da_free(cmd_out);
-  da_free(cmd_expect);
-  da_free(cmd);
-  if(file_exists(out)) delete_file(out);
-
+  da_free(sb_out);
+  da_free(sb_expect);
   return result;
 }
 
@@ -73,22 +110,10 @@ int update_test(void *arg) {
 
   String_Builder *path = arg;
 
-  String_View choped = sb_to_sv(*path);
-  if (!sv_chop_prefix(&choped, SVLIT(SRC_DIR)))
-    UNREACHABLE("file must in "SRC_DIR);
+  const char *out = temp_outfile(path->items, TEST_DIR, ".out");
+  if (!build_run_test(path->items, out)) return 1;
 
-  char *code   = temp_sprintf("../"SRC_DIR SV_Fmt, SV_Arg(choped));
-  char *name   = temp_file_name(path->items);
-  char *out    = temp_sprintf("../"TEST_DIR SV_Fmt".out", SV_Arg(choped));
-
-  cmd_append(&cmd, "../mcc", "-r", code);
-  cmd_run(&cmd, .stdout_path = out, .stderr_path = out);
-
-  return_defer(0);
- defer:
-  da_free(cmd);
-
-  return result;
+  return 0;
 }
 
 void usage(FILE *stream, const char *name)
@@ -123,7 +148,7 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  char *cc = getenv("CC");
+  cc = getenv("CC");
   if (cc == NULL) cc = "cc";
 
   Cmd cmd = {0};
@@ -139,34 +164,45 @@ int main(int argc, char **argv)
       return 1;
     }
 
-    Paths paths = { 0 };
-    if (!walk_dir(SRC_DIR, collect_tests, .data = &paths)) return 1;
-
     if (!set_current_dir(WORK_DIR)) {
       nob_log(NOB_ERROR, "failed to cd "WORK_DIR);
       return 1;
     }
 
+    Paths paths = { 0 };
+    if (!walk_dir("../"SRC_DIR, collect_tests, .data = &paths)) return 1;
+
     size_t max_batch_size = nprocs();
+    if (max_batch_size == 0) max_batch_size = 1;
+    size_t passed = 0;
     size_t i = 0;
     while (i < paths.count) {
-      size_t batch_size = paths.count < max_batch_size ?
-        paths.count : max_batch_size;
-      thrd_t *threads = calloc(batch_size, sizeof(thrd_t));
+      size_t remaining  = paths.count - i;
+      size_t batch_size = remaining < max_batch_size ?
+        remaining : max_batch_size;
 
+      thrd_t *threads = calloc(batch_size, sizeof(thrd_t));
+      if (threads == NULL) return 1;
+
+      size_t created = 0;
       for (int t = 0; t < batch_size; ++t) {
-        thrd_create(&threads[t], test_func, &paths.items[t]);
+        int r = thrd_create(&threads[created], test_func,
+                            &paths.items[i + t]);
+        if (r == thrd_success) created += 1;
       }
 
-      for (int t = 0; t < batch_size; ++t) {
-        if (thrd_join(threads[t], NULL) != thrd_success) return 1;
+      for (size_t t = 0; t < created; ++t) {
+        int r = 0;
+        if (thrd_join(threads[t], &r) == thrd_success && r == 0) {
+          passed += 1;
+        }
       }
 
       free(threads);
       i += batch_size;
     }
+    nob_log(NOB_INFO, "test passed %ld/%ld", passed, paths.count);
   }
 
   return 0;
 }
-

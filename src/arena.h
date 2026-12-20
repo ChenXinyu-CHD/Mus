@@ -6,9 +6,12 @@
 #define ARENA_H
 
 #include <stdlib.h>
+#include <stddef.h>
+#include <stdalign.h>
 
 typedef struct {
   size_t size;
+  alignas(max_align_t)
   char data[];
 } Arena_Slot;
 
@@ -16,7 +19,7 @@ typedef struct Arena_Block Arena_Block;
 struct Arena_Block {
   Arena_Block *next;
   size_t capacity;
-  char data[];
+  alignas(max_align_t) char data[];
 };
 
 Arena_Block *new_arena_block(size_t capacity);
@@ -61,6 +64,9 @@ void arena_trim(Arena *a);
 Arena  default_arena = {0};
 Arena *current_arena = &default_arena;
 
+#include <assert.h>
+#include <string.h>
+
 void set_arena(Arena *arena)
 {
   assert(arena);
@@ -90,12 +96,14 @@ void free_arena_block(Arena_Block *r)
 void *arena_alloc(size_t size)
 {
   size_t alloc_size = size + sizeof(Arena_Slot);
+  size_t align = alignof(max_align_t);
+  alloc_size = (alloc_size + align - 1) * align / align;
 
   if (current_arena->end == NULL) {
     assert(current_arena->begin == NULL);
 
     size_t capacity = ARENA_DEFAULT_CAPACITY;
-    if (capacity < size) capacity = size;
+    if (capacity < alloc_size) capacity = alloc_size;
 
     current_arena->end   = new_arena_block(capacity);
     current_arena->begin = current_arena->end;
@@ -103,18 +111,16 @@ void *arena_alloc(size_t size)
   }
 
   while (current_arena->end->next != NULL) {
-    if (current_arena->used + alloc_size < current_arena->end->capacity)
+    if (current_arena->used + alloc_size <= current_arena->end->capacity)
       break;
 
     current_arena->end  = current_arena->end->next;
     current_arena->used = 0;
   }
 
-  if (current_arena->used + alloc_size > current_arena->end->capacity) {
-    assert(current_arena->end->next == NULL);
-
+  if (current_arena->end->next == NULL) {
     size_t capacity = ARENA_DEFAULT_CAPACITY;
-    if (capacity < size) capacity = size;
+    if (capacity < alloc_size) capacity = alloc_size;
 
     current_arena->end->next = new_arena_block(capacity);
     current_arena->end       = current_arena->end->next;

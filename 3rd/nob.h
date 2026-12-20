@@ -1153,6 +1153,8 @@ NOBDEF void nob__go_rebuild_urself(int argc, char **argv, const char *source_pat
     exit(0);
 }
 
+#include <threads.h>
+
 static size_t nob_temp_size = 0;
 thread_local char nob_temp[NOB_TEMP_CAPACITY] = {0};
 
